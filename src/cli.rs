@@ -417,6 +417,23 @@ struct ModelConfig {
     fallback_model: Option<String>,
 }
 
+fn resolve_model_value(
+    provider: &str,
+    model_value: Option<String>,
+    model_was_set: bool,
+) -> Result<String, &'static str> {
+    match model_value.filter(|model| !model.trim().is_empty()) {
+        Some(model) => Ok(model),
+        None if model_was_set => Err("--model must not be empty or whitespace"),
+        None => Ok(default_model_for_provider(provider)),
+    }
+}
+
+fn is_unknown_model_for_provider(provider: &str, model: &str) -> bool {
+    let known_models = known_models_for_provider(provider);
+    !known_models.is_empty() && !known_models.contains(&model)
+}
+
 /// Parse provider, base URL, API key, model, and fallback from CLI args and config.
 fn parse_model_config(
     args: &[String],
@@ -487,9 +504,26 @@ fn parse_model_config(
         }
     };
 
-    let model = flag_value(args, &["--model"])
-        .or_else(|| file_config.get("model").cloned())
-        .unwrap_or_else(|| default_model_for_provider(&provider));
+    let model_was_set = args.iter().any(|a| a == "--model") || file_config.contains_key("model");
+    let model = match resolve_model_value(
+        &provider,
+        flag_value(args, &["--model"]).or_else(|| file_config.get("model").cloned()),
+        model_was_set,
+    ) {
+        Ok(model) => model,
+        Err(message) => {
+            eprintln!("{RED}error:{RESET} {message}");
+            std::process::exit(1);
+        }
+    };
+
+    if is_unknown_model_for_provider(&provider, &model) {
+        let known_models = known_models_for_provider(&provider);
+        eprintln!(
+            "{YELLOW}warning:{RESET} Unknown model '{model}' for provider '{provider}'. Known models: {}",
+            known_models.join(", ")
+        );
+    }
 
     // --fallback <provider>: fallback provider if primary fails
     let fallback_provider = flag_value(args, &["--fallback"])
@@ -2762,6 +2796,46 @@ command = "server-two"
         ];
         let config = parse_args(&args).unwrap();
         assert_eq!(config.prompt_arg, Some("do something".to_string()));
+    }
+
+    #[test]
+    fn test_resolve_model_rejects_empty_explicit_value() {
+        let err = resolve_model_value("anthropic", Some(String::new()), true).unwrap_err();
+        assert_eq!(err, "--model must not be empty or whitespace");
+    }
+
+    #[test]
+    fn test_resolve_model_rejects_whitespace_explicit_value() {
+        let err = resolve_model_value("anthropic", Some(" \t\n ".to_string()), true).unwrap_err();
+        assert_eq!(err, "--model must not be empty or whitespace");
+    }
+
+    #[test]
+    fn test_resolve_model_uses_default_when_unset() {
+        let model = resolve_model_value("openai", None, false).unwrap();
+        assert_eq!(model, default_model_for_provider("openai"));
+    }
+
+    #[test]
+    fn test_unknown_model_warning_predicate_for_first_party_provider() {
+        assert!(is_unknown_model_for_provider(
+            "anthropic",
+            "claude-typo-4-7"
+        ));
+        assert!(!is_unknown_model_for_provider(
+            "anthropic",
+            default_model_for_provider("anthropic").as_str()
+        ));
+    }
+
+    #[test]
+    fn test_unknown_model_warning_predicate_skips_open_ended_providers() {
+        assert!(!is_unknown_model_for_provider("openrouter", "custom/model"));
+        assert!(!is_unknown_model_for_provider("custom", "anything"));
+        assert!(!is_unknown_model_for_provider(
+            "unknown-provider",
+            "anything"
+        ));
     }
 
     #[test]
